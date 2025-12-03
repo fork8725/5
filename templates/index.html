@@ -1,0 +1,342 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>AeroNetB 数据模型仪表盘</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="container">
+    <h1>AeroNetB 逻辑数据模型（5.2）仪表盘</h1>
+
+    <div id="auth">
+      <form id="login-form">
+        <label for="username">用户名</label>
+        <input type="text" id="username" placeholder="用户名" required />
+        <label for="password">密码</label>
+        <input type="password" id="password" placeholder="密码" required />
+        <button type="submit">登录</button>
+      </form>
+      <div id="user-info" style="display:none"></div>
+    </div>
+
+    <div id="dataset-tabs" class="tabs">
+      <button data-dataset="epa" class="tab active">设备精度档案</button>
+      <button data-dataset="pps" class="tab">工艺参数方案</button>
+      <button data-dataset="epm" class="tab">设备工艺匹配</button>
+    </div>
+
+    <div class="toolbar">
+      <label for="search" class="sr-only">搜索</label>
+      <input id="search" type="text" placeholder="搜索...（按当前表字段包含匹配）" />
+      <div class="pager">
+        <button id="prev-page">上一页</button>
+        <span id="page-info">第 1 页</span>
+        <button id="next-page">下一页</button>
+      </div>
+    </div>
+
+    <div id="error" class="error" style="display:none"></div>
+    <div id="loading" class="loading" style="display:none">加载中...</div>
+
+    <div id="admin-panel" style="display:none">
+      <h2 id="form-title">创建</h2>
+      <form id="create-form"></form>
+    </div>
+
+    <div class="table-wrap">
+      <table id="data-table">
+        <thead></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+    <div id="empty" class="empty" style="display:none">暂无数据</div>
+  </div>
+
+  <script>
+    let token = null;
+    let role = 'guest';
+    let current = 'epa';
+    let allRows = [];
+    let page = 1;
+    const pageSize = 10;
+
+    const endpoints = {
+      epa: { list: '/equipment-precision-archives', create: '/equipment-precision-archives', del: (id) => `/equipment-precision-archives/${id}` },
+      pps: { list: '/process-param-schemes', create: '/process-param-schemes', del: (id) => `/process-param-schemes/${id}` },
+      epm: { list: '/equipment-process-matches', create: '/equipment-process-matches', del: (id) => `/equipment-process-matches/${id}` },
+    };
+
+    const tableSchemas = {
+      epa: {
+        headers: ['档案ID','设备ID','检测时间','检测项目','标准值','实际值','偏差值','精度等级','下次检测时间','数据状态','操作'],
+        row: (r) => [r.precisionarchiveid, r.equipmentid, new Date(r.detectiontime).toLocaleString(), r.detectionitem, r.standardvalue, r.actualvalue, r.deviationvalue, r.precisionlevel, new Date(r.nextdetectiontime).toLocaleString(), r.datastatus, actionButtons(r.precisionarchiveid)],
+        idField: 'precisionarchiveid',
+      },
+      pps: {
+        headers: ['方案ID','部件ID','工艺类型','适用设备类型','核心参数','版本','验证合格率(%)','发布状态','发布时间','操作'],
+        row: (r) => [r.schemeid, r.componentid, r.processtype, r.applicableequipmenttype, JSON.stringify(r.coreparams), r.schemeversion, r.verificationqualifiedrate, r.releasestatus, r.releasetime ? new Date(r.releasetime).toLocaleString() : '', actionButtons(r.schemeid)],
+        idField: 'schemeid',
+      },
+      epm: {
+        headers: ['匹配ID','设备ID','方案ID','优先级','历史次数','平均合格率(%)','适配建议','状态','操作'],
+        row: (r) => [r.matchid, r.equipmentid, r.schemeid, r.matchpriority, r.historicalusagecount, r.averagequalifiedrate, r.adaptationsuggestion || '', r.matchstatus, actionButtons(r.matchid)],
+        idField: 'matchid',
+      },
+    };
+
+    function setLoading(on) {
+      document.getElementById('loading').style.display = on ? 'block' : 'none';
+    }
+    function showError(msg) {
+      const el = document.getElementById('error');
+      el.textContent = msg || '';
+      el.style.display = msg ? 'block' : 'none';
+    }
+    function toggleEmpty(show) {
+      document.getElementById('empty').style.display = show ? 'block' : 'none';
+    }
+
+    function actionButtons(id) {
+      return role === 'admin' ? `<button class="delete-btn" data-id="${id}">删除</button>` : '';
+    }
+
+    function renderTableHeader(headers) {
+      const thead = document.querySelector('#data-table thead');
+      thead.innerHTML = `<tr>${headers.map(h => `<th>${h}</th>`).join('')}</tr>`;
+    }
+
+    function renderPage() {
+      const tbody = document.querySelector('#data-table tbody');
+      const search = document.getElementById('search').value.trim().toLowerCase();
+      const filtered = !search ? allRows : allRows.filter(r => JSON.stringify(r).toLowerCase().includes(search));
+      const total = filtered.length;
+      const maxPage = Math.max(1, Math.ceil(total / pageSize));
+      page = Math.min(page, maxPage);
+      document.getElementById('page-info').textContent = `第 ${page} 页 / 共 ${maxPage} 页（${total} 条）`;
+      tbody.innerHTML = '';
+      toggleEmpty(total === 0);
+      const start = (page - 1) * pageSize;
+      const slice = filtered.slice(start, start + pageSize);
+      for (const row of slice) {
+        const tr = document.createElement('tr');
+        const cells = tableSchemas[current].row(row);
+        tr.innerHTML = cells.map(c => `<td title="${String(c).replace(/"/g,'&quot;')}">${c}</td>`).join('');
+        tbody.appendChild(tr);
+      }
+    }
+
+    async function fetchList() {
+      setLoading(true);
+      showError('');
+      toggleEmpty(false);
+      try {
+        const res = await fetch(endpoints[current].list);
+        if (!res.ok) {
+          showError(`加载失败: ${res.status}`);
+          allRows = [];
+          renderPage();
+          return;
+        }
+        allRows = await res.json();
+        page = 1;
+        renderPage();
+      } catch (e) {
+        showError(e.message || '加载失败');
+        allRows = [];
+        renderPage();
+      } finally {
+        setLoading(false);
+      }
+    }
+
+    function renderForm() {
+      const panel = document.getElementById('admin-panel');
+      panel.style.display = role === 'admin' ? 'block' : 'none';
+      const form = document.getElementById('create-form');
+      if (current === 'epa') {
+        form.innerHTML = `
+          <input name=\"precisionarchiveid\" placeholder=\"档案ID\" required />
+          <input name=\"equipmentid\" placeholder=\"设备ID\" required />
+          <input name=\"detectionitem\" placeholder=\"检测项目\" required />
+          <input name=\"standardvalue\" type=\"number\" step=\"0.000001\" placeholder=\"标准值\" required />
+          <input name=\"actualvalue\" type=\"number\" step=\"0.000001\" placeholder=\"实际值\" required />
+          <input name=\"deviationvalue\" type=\"number\" step=\"0.000001\" placeholder=\"偏差值\" required />
+          <select name=\"precisionlevel\">\n            <option>A</option>\n            <option>B</option>\n            <option>C</option>\n            <option>D</option>\n          </select>
+          <input name=\"datastatus\" placeholder=\"数据状态\" value=\"有效\" />
+          <button type=\"submit\">创建</button>`;
+      } else if (current === 'pps') {
+        form.innerHTML = `
+          <input name=\"schemeid\" placeholder=\"方案ID\" required />
+          <input name=\"componentid\" placeholder=\"部件ID\" required />
+          <input name=\"processtype\" placeholder=\"工艺类型\" required />
+          <input name=\"applicableequipmenttype\" placeholder=\"适用设备类型\" required />
+          <textarea name=\"coreparams\" placeholder=\"核心参数（JSON）\" required></textarea>
+          <input name=\"schemeversion\" placeholder=\"版本\" value=\"V1.0\" />
+          <input name=\"verificationqualifiedrate\" type=\"number\" step=\"0.01\" placeholder=\"验证合格率(%)\" value=\"0\" />
+          <select name=\"releasestatus\">\n            <option>草稿</option>\n            <option>待验证</option>\n            <option>已发布</option>\n            <option>已废止</option>\n          </select>
+          <button type=\"submit\">创建</button>`;
+      } else if (current === 'epm') {
+        form.innerHTML = `
+          <input name=\"matchid\" placeholder=\"匹配ID\" required />
+          <input name=\"equipmentid\" placeholder=\"设备ID\" required />
+          <input name=\"schemeid\" placeholder=\"方案ID\" required />
+          <input name=\"matchpriority\" type=\"number\" placeholder=\"优先级\" value=\"3\" />
+          <input name=\"historicalusagecount\" type=\"number\" placeholder=\"历史次数\" value=\"0\" />
+          <input name=\"averagequalifiedrate\" type=\"number\" step=\"0.01\" placeholder=\"平均合格率(%)\" value=\"0\" />
+          <input name=\"adaptationsuggestion\" placeholder=\"适配建议\" />
+          <select name=\"matchstatus\">\n            <option>有效</option>\n            <option>无效</option>\n            <option>待优化</option>\n          </select>
+          <button type=\"submit\">创建</button>`;
+      }
+    }
+
+    async function switchDataset(ds) {
+      current = ds;
+      document.querySelectorAll('#dataset-tabs .tab').forEach(btn => btn.classList.toggle('active', btn.getAttribute('data-dataset') === ds));
+      renderTableHeader(tableSchemas[current].headers);
+      renderForm();
+      await fetchList();
+    }
+
+    document.getElementById('dataset-tabs').addEventListener('click', (e) => {
+      const btn = e.target.closest('.tab');
+      if (!btn) return;
+      const ds = btn.getAttribute('data-dataset');
+      switchDataset(ds);
+    });
+
+    document.getElementById('search').addEventListener('input', () => {
+      page = 1;
+      renderPage();
+    });
+    document.getElementById('prev-page').addEventListener('click', () => {
+      page = Math.max(1, page - 1);
+      renderPage();
+    });
+    document.getElementById('next-page').addEventListener('click', () => {
+      const total = allRows.length;
+      const maxPage = Math.max(1, Math.ceil(total / pageSize));
+      page = Math.min(maxPage, page + 1);
+      renderPage();
+    });
+
+    document.getElementById('create-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      if (role !== 'admin' || !token) return alert('需要管理员登录');
+      const fd = new FormData(e.target);
+      let body;
+      if (current === 'epa') {
+        body = {
+          precisionarchiveid: fd.get('precisionarchiveid').trim(),
+          equipmentid: fd.get('equipmentid').trim(),
+          detectionitem: fd.get('detectionitem').trim(),
+          standardvalue: parseFloat(fd.get('standardvalue')),
+          actualvalue: parseFloat(fd.get('actualvalue')),
+          deviationvalue: parseFloat(fd.get('deviationvalue')),
+          precisionlevel: fd.get('precisionlevel'),
+          datastatus: (fd.get('datastatus')||'').trim() || '有效',
+        };
+      } else if (current === 'pps') {
+        let coreparams = {};
+        try { coreparams = JSON.parse(fd.get('coreparams')); } catch { return alert('核心参数需为合法JSON'); }
+        body = {
+          schemeid: fd.get('schemeid').trim(),
+          componentid: fd.get('componentid').trim(),
+          processtype: fd.get('processtype').trim(),
+          applicableequipmenttype: fd.get('applicableequipmenttype').trim(),
+          coreparams,
+          schemeversion: (fd.get('schemeversion')||'').trim() || 'V1.0',
+          verificationqualifiedrate: parseFloat(fd.get('verificationqualifiedrate')||'0'),
+          releasestatus: fd.get('releasestatus'),
+        };
+      } else if (current === 'epm') {
+        body = {
+          matchid: fd.get('matchid').trim(),
+          equipmentid: fd.get('equipmentid').trim(),
+          schemeid: fd.get('schemeid').trim(),
+          matchpriority: parseInt(fd.get('matchpriority')||'3',10),
+          historicalusagecount: parseInt(fd.get('historicalusagecount')||'0',10),
+          averagequalifiedrate: parseFloat(fd.get('averagequalifiedrate')||'0'),
+          adaptationsuggestion: (fd.get('adaptationsuggestion')||'').trim() || null,
+          matchstatus: fd.get('matchstatus'),
+        };
+      }
+      const res = await fetch(endpoints[current].create, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify(body)
+      });
+      if (!res.ok) {
+        try {
+          const data = await res.json();
+          alert(data.detail || '操作失败');
+        } catch { alert('操作失败'); }
+      }
+      e.target.reset();
+      await fetchList();
+    });
+
+    document.querySelector('#data-table').addEventListener('click', async (e) => {
+      const btn = e.target.closest('.delete-btn');
+      if (!btn) return;
+      if (role !== 'admin' || !token) return alert('需要管理员登录');
+      const id = btn.getAttribute('data-id');
+      const res = await fetch(endpoints[current].del(id), { method: 'DELETE', headers: { Authorization: `Bearer ${token}` } });
+      if (!res.ok && res.status !== 204) {
+        try {
+          const data = await res.json();
+          alert(data.detail || '删除失败');
+        } catch { alert('删除失败'); }
+      }
+      await fetchList();
+    });
+
+    async function refreshUser() {
+      if (!token) {
+        role = 'guest';
+        document.getElementById('admin-panel').style.display = 'none';
+        document.getElementById('user-info').style.display = 'none';
+        return;
+      }
+      const res = await fetch('/me', { headers: { Authorization: `Bearer ${token}` } });
+      if (!res.ok) {
+        role = 'guest';
+        token = null;
+        document.getElementById('admin-panel').style.display = 'none';
+        document.getElementById('user-info').style.display = 'none';
+        return;
+      }
+      const me = await res.json();
+      role = me.role;
+      const info = document.getElementById('user-info');
+      info.textContent = `已登录: ${me.username} (${me.role})`;
+      info.style.display = 'block';
+      document.getElementById('admin-panel').style.display = role === 'admin' ? 'block' : 'none';
+    }
+
+    document.getElementById('login-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const username = document.getElementById('username').value.trim();
+      const password = document.getElementById('password').value;
+      const body = new URLSearchParams();
+      body.append('username', username);
+      body.append('password', password);
+      body.append('grant_type', 'password');
+      const res = await fetch('/auth/login', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body });
+      if (!res.ok) {
+        const data = await res.json();
+        alert(data.detail || '登录失败');
+        return;
+      }
+      const data = await res.json();
+      token = data.access_token;
+      await refreshUser();
+      await switchDataset(current);
+    });
+
+    // Initial render
+    refreshUser();
+    switchDataset('epa');
+  </script>
+</body>
+</html>
